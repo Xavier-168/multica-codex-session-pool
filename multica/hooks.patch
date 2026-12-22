@@ -33,22 +33,20 @@ diff --git a/server/internal/daemon/daemon.go b/server/internal/daemon/daemon.go
 
  	// Start workspace sync loop to discover newly created workspaces.
  	go d.workspaceSyncLoop(ctx)
-@@ -9058,7 +9063,14 @@
- 	// *os.File cannot cross its JSON response back to us. Claiming there would
- 	// leave the agent running with no protection at all — which is exactly the
- 	// re-dispatch window this guards.
--	envClaim, err := execenv.ClaimEnvRoot(taskRootDirParams(d.cfg.WorkspacesRoot, task))
-+	standby := d.takeCodexStandby(task, provider, usesCustomProfileCommand)
-+	var envClaim *execenv.EnvRootClaim
-+	if standby != nil {
-+		envClaim = standby.claim
-+		defer standby.finish()
-+	} else {
-+		envClaim, err = execenv.ClaimEnvRoot(taskRootDirParams(d.cfg.WorkspacesRoot, task))
-+	}
- 	if err != nil {
- 		return TaskResult{}, fmt.Errorf("claim execution environment: %w", err)
+@@ -9064,6 +9069,13 @@
  	}
+ 	defer envClaim.Release()
+
++	// Keep the canonical task claim across both paths: a random standby
++	// root alone cannot exclude a concurrent re-dispatch of this task.
++	standby := d.takeCodexStandby(task, provider, usesCustomProfileCommand)
++	if standby != nil {
++		defer standby.finish()
++	}
++
+ 	// Try to reuse the workdir from a previous task on the same (agent, issue) pair.
+ 	var env *execenv.Environment
+ 	// For a built-in codex task, use the version paired with the resolved path
 @@ -9531,6 +9543,10 @@
  			if localAssignment != nil {
  				prepParams.LocalWorkDir = localAssignment.AbsPath

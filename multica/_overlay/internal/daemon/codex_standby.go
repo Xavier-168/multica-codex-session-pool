@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -117,12 +118,29 @@ func saveStandbyProfile(path string, p standbyProfile) error {
 	if err != nil || !p.valid() || len(raw) > 4096 || !filepath.IsAbs(path) {
 		return errors.New("invalid standby profile")
 	}
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	return publishStandbyProfile(path, bytes.NewReader(raw))
+}
+
+// Publish a complete, private inode without replacing a concurrent writer.
+// The temp file and final name must be on the same filesystem.
+func publishStandbyProfile(path string, src io.Reader) error {
+	if _, err := os.Lstat(path); err == nil {
+		return os.ErrExist
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".standby-*")
 	if err != nil {
 		return err
 	}
-	_, err = file.Write(raw)
-	return errors.Join(err, file.Close())
+	defer os.Remove(f.Name())
+	if _, err = io.Copy(f, src); err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	return os.Link(f.Name(), path)
 }
 
 func readStandbyProfile(path string) (standbyProfile, error) {
@@ -189,7 +207,7 @@ func (d *Daemon) standbySlot(p standbyProfile) *pool.Slot[*codexStandby] {
 			d.logger.Warn("could not persist standby settings; using memory only")
 		}
 	}
-	m.slot = pool.New(d.rootCtx, func(ctx context.Context) (*codexStandby, error) {
+	m.slot = pool.NewMonitored(d.rootCtx, func(ctx context.Context) (*codexStandby, error) {
 		bounded, cancel := context.WithTimeout(ctx, 45*time.Second)
 		defer cancel()
 		item, err := d.buildCodexStandby(bounded, p)
@@ -199,7 +217,7 @@ func (d *Daemon) standbySlot(p standbyProfile) *pool.Slot[*codexStandby] {
 			d.logger.Info("codex standby ready")
 		}
 		return item, err
-	}, (*codexStandby).discard)
+	}, (*codexStandby).discard, func(s *codexStandby) <-chan struct{} { return s.proc.Done() })
 	return nil
 }
 
@@ -240,30 +258,23 @@ type codexStandby struct {
 	claim   *execenv.EnvRootClaim
 	release func()
 	root    os.FileInfo
+	logger  *slog.Logger
 }
 
 func (s *codexStandby) finish() {
 	s.proc.Close()
+	s.claim.Release()
 	s.release()
 }
 
 // Only unbound roots created by this instance qualify for removal.
 func (s *codexStandby) discard() {
 	s.proc.Close()
-	root := s.claim.RootDir()
-	defer s.claim.Release()
 	defer s.release()
-	if info, err := os.Lstat(root); err != nil || s.root == nil || !os.SameFile(info, s.root) {
-		return
+	defer s.claim.Release()
+	if err := s.claim.DiscardStandby(s.profile.Workspace, s.id, s.root); err != nil {
+		s.logger.Warn("codex standby cleanup failed", "reservation", s.id, "workspace", s.profile.Workspace, "root", s.claim.RootDir(), "error", err)
 	}
-	owner, err := execenv.ReadEnvRootOwner(root)
-	if err != nil || owner == nil || owner.TaskID != s.id || owner.WorkspaceID != s.profile.Workspace {
-		return
-	}
-	if _, err = execenv.ReadManagedEnvProvenance(root); !errors.Is(err, os.ErrNotExist) {
-		return
-	}
-	_ = os.RemoveAll(root)
 }
 
 func (d *Daemon) buildCodexStandby(ctx context.Context, p standbyProfile) (*codexStandby, error) {
@@ -293,7 +304,7 @@ func (d *Daemon) buildCodexStandby(ctx context.Context, p standbyProfile) (*code
 	if err != nil {
 		return nil, err
 	}
-	s := &codexStandby{id: id, profile: p, claim: claim, release: d.markActiveEnvRoot(claim.RootDir())}
+	s := &codexStandby{logger: d.logger, id: id, profile: p, claim: claim, release: d.markActiveEnvRoot(claim.RootDir())}
 	success := false
 	defer func() {
 		if !success {
