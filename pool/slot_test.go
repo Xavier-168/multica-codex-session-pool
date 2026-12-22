@@ -77,3 +77,52 @@ func TestFailedLaunchBacksOff(t *testing.T) {
 		t.Fatal("busy retry")
 	}
 }
+
+func TestMonitoredTransferIgnoresLateExit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	type process struct{ exit chan struct{} }
+	var disposed atomic.Int32
+	s := NewMonitored(ctx, func(context.Context) (*process, error) {
+		return &process{exit: make(chan struct{})}, nil
+	}, func(*process) { disposed.Add(1) }, func(p *process) <-chan struct{} { return p.exit })
+	defer s.Close()
+	for i := 0; i < 100; i++ {
+		if err := s.WaitReady(ctx); err != nil {
+			t.Fatal(err)
+		}
+		p, ok := s.Take(func(*process) bool { return true })
+		if !ok {
+			t.Fatal("refill not available")
+		}
+		close(p.exit)
+	}
+	if err := s.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if disposed.Load() != 1 {
+		t.Fatalf("disposed %d, expected only the final unused resource", disposed.Load())
+	}
+}
+
+func TestMonitoredExitAndShutdownDisposeOnce(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var disposed atomic.Int32
+	exit := make(chan struct{})
+	s := NewMonitored(ctx, func(context.Context) (int, error) { return 1, nil },
+		func(int) { disposed.Add(1) }, func(int) <-chan struct{} { return exit })
+	defer s.Close()
+	if err := s.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	close(exit)
+	if _, ok := s.Take(func(int) bool { return true }); ok {
+		t.Fatal("claimed exited resource")
+	}
+	s.Close()
+	if disposed.Load() != 1 {
+		t.Fatalf("disposed %d times", disposed.Load())
+	}
+}

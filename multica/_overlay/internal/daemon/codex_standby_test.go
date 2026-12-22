@@ -4,7 +4,9 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -13,9 +15,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/multica-ai/multica/server/internal/daemon/execenv"
 	"github.com/multica-ai/multica/server/pkg/agent"
 )
 
@@ -103,12 +107,13 @@ while IFS= read -r line; do
 done
 `
 
-func TestStandbyRunTask(t *testing.T) {
+func standbyDaemon(t *testing.T) (*Daemon, Task, context.Context, string, func()) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 	task := firstTurnFixture()
 	d, _, cleanup := newLeaderReuseTestDaemon(t)
-	defer cleanup()
+	t.Cleanup(cleanup)
 	dir := t.TempDir()
 	exe := filepath.Join(dir, "codex")
 	writeTestExecutable(t, exe, []byte(standbyPeer))
@@ -120,8 +125,7 @@ func TestStandbyRunTask(t *testing.T) {
 	d.deletingStores = make(map[string]bool)
 	d.activeStoresCond = sync.NewCond(&d.activeStoresMu)
 	d.warmPool = agent.NewWarmSessionPool(agent.WarmSessionPoolConfig{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
-	defer d.warmPool.Close()
-	defer d.firstTurn.close()
+
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("CODEX_HOME", t.TempDir())
 	profile := filepath.Join(dir, "profile.json")
@@ -139,6 +143,34 @@ func TestStandbyRunTask(t *testing.T) {
 		t.Fatal("standby must be opt-in")
 	}
 	t.Setenv("MULTICA_CODEX_STANDBY", "1")
+	t.Cleanup(func() { d.warmPool.Close() })
+	t.Cleanup(d.firstTurn.close)
+	wait := func() {
+		t.Helper()
+		if d.firstTurn.slot == nil {
+			t.Fatal("slot was not started")
+		}
+		if err := d.firstTurn.slot.WaitReady(ctx); err != nil {
+			t.Fatalf("wait for standby: %v", err)
+		}
+	}
+	return d, task, ctx, dir, wait
+}
+
+func readyStandby(t *testing.T) (*Daemon, Task, context.Context, func()) {
+	t.Helper()
+	d, task, ctx, _, wait := standbyDaemon(t)
+	task.Agent.SkillRefs = nil
+	if s := d.takeCodexStandby(task, "codex", false); s != nil {
+		t.Fatal("initial request should be cold")
+	}
+	wait()
+	return d, task, ctx, wait
+}
+
+func TestStandbyRunTask(t *testing.T) {
+	d, task, ctx, dir, wait := standbyDaemon(t)
+	profile := filepath.Join(dir, "profile.json")
 	read := func() string { data, _ := os.ReadFile(filepath.Join(dir, "events")); return string(data) }
 	run := func(x Task) TaskResult {
 		x.ID = uuid.NewString()
@@ -148,15 +180,6 @@ func TestStandbyRunTask(t *testing.T) {
 			t.Fatalf("runTask status=%q err=%v trace=%s", r.Status, err, read())
 		}
 		return r
-	}
-	wait := func() {
-		t.Helper()
-		if d.firstTurn.slot == nil {
-			t.Fatal("slot was not started")
-		}
-		if err := d.firstTurn.slot.WaitReady(ctx); err != nil {
-			t.Fatalf("wait: %v trace=%s", err, read())
-		}
 	}
 	cold := run(task)
 	wait()
@@ -252,5 +275,150 @@ func TestStandbyProfileIsMetadataOnly(t *testing.T) {
 	}
 	if _, err := readStandbyProfile(file); err == nil {
 		t.Fatal("extra data accepted")
+	}
+}
+
+// A running cold dispatch already owns the canonical path. A ready blank
+// must not let a second delivery of the same task bypass that exclusion.
+func TestStandbyRejectsBusyTask(t *testing.T) {
+	d, task, ctx, wait := readyStandby(t)
+	claim, err := execenv.ClaimEnvRoot(taskRootDirParams(d.cfg.WorkspacesRoot, task))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer claim.Release()
+	task.AuthToken = "mat_" + uuid.NewString()
+	if _, err = d.runTask(ctx, task, "codex", 0, d.logger); err == nil || !strings.Contains(err.Error(), "held by a running execution") {
+		t.Fatalf("duplicate dispatch not blocked by task lock: %v", err)
+	}
+	wait()
+	claim.Release()
+	result, err := d.runTask(ctx, task, "codex", 0, d.logger)
+	if err != nil || result.Status != "completed" {
+		t.Fatalf("claim after release: %v status=%s", err, result.Status)
+	}
+}
+
+func TestStandbyExitRefillsWithoutTask(t *testing.T) {
+	d, _, _, wait := readyStandby(t)
+	idle := func() *codexStandby {
+		t.Helper()
+		var current *codexStandby
+		d.firstTurn.slot.Take(func(v *codexStandby) bool { current = v; return false })
+		if current == nil {
+			t.Fatal("expected an available standby")
+		}
+		return current
+	}
+	before := idle()
+	dir := before.claim.RootDir()
+	before.proc.Close()
+	wait()
+	after := idle()
+	if after == before || !after.proc.Alive() {
+		t.Fatal("an exited process remained ready")
+	}
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) || d.isActiveEnvRoot(dir) {
+		t.Fatalf("old idle root not released: %v", err)
+	}
+}
+
+func TestStandbyDiscardKeepsRetryIdentity(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission failure requires an unprivileged user")
+	}
+	d, task, _, _, wait := standbyDaemon(t)
+	var logs bytes.Buffer
+	d.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	task.Agent.SkillRefs = nil
+	d.takeCodexStandby(task, "codex", false)
+	wait()
+	var root, id, workspace string
+	d.firstTurn.slot.Take(func(s *codexStandby) bool {
+		root = s.claim.RootDir()
+		id = s.id
+		workspace = s.profile.Workspace
+		return false
+	})
+	if root == "" {
+		t.Fatal("missing idle root")
+	}
+	sub := filepath.Join(root, "blocked")
+	if err := os.Mkdir(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "leaf"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sub, 0500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(sub, 0700)
+	d.firstTurn.close()
+	if !strings.Contains(logs.String(), "codex standby cleanup failed") || !strings.Contains(logs.String(), id) {
+		t.Error("missing cleanup warning and reservation ID")
+	}
+	owner, err := execenv.ReadEnvRootOwner(root)
+	if err != nil || owner == nil || owner.TaskID != id || owner.WorkspaceID != workspace {
+		t.Fatalf("lost retry identity after partial removal: %v", err)
+	}
+	if d.isActiveEnvRoot(root) {
+		t.Fatal("failed cleanup leaked active guard")
+	}
+	if err := os.Chmod(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	retry, err := execenv.ClaimEnvRoot(taskRootDirParams(d.cfg.WorkspacesRoot, Task{ID: id, WorkspaceID: workspace, WorkspaceSlug: "demo"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer retry.Release()
+	if _, err := os.Lstat(sub); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("retry did not clear stale contents: %v", err)
+	}
+}
+
+func TestStandbyProfileInterruptedPublication(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	input := io.MultiReader(strings.NewReader("{"), iotest.ErrReader(io.ErrUnexpectedEOF))
+	if err := publishStandbyProfile(path, input); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("write error: %v", err)
+	}
+	if files, err := os.ReadDir(filepath.Dir(path)); err != nil || len(files) != 0 {
+		t.Fatalf("partial publication: %v %v", files, err)
+	}
+	p, _ := standbyKey(firstTurnFixture())
+	if err := saveStandbyProfile(path, p); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readStandbyProfile(path); err != nil || got != p {
+		t.Fatalf("retry failed: %v", err)
+	}
+}
+
+func TestStandbyProfileConcurrentWriters(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	var wg sync.WaitGroup
+	winners := make(chan standbyProfile, 8)
+	for range 8 {
+		p, _ := standbyKey(firstTurnFixture())
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			err := saveStandbyProfile(path, p)
+			if err == nil {
+				winners <- p
+			} else if !errors.Is(err, os.ErrExist) {
+				t.Errorf("save: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	close(winners)
+	if len(winners) != 1 {
+		t.Fatalf("want one publisher, got %d", len(winners))
+	}
+	if got, err := readStandbyProfile(path); err != nil || got != <-winners {
+		t.Fatalf("incomplete or overwritten profile: %v", err)
 	}
 }

@@ -15,6 +15,7 @@ import (
 // session pool until it has been claimed and completed a real turn.
 type PreparedCodex struct {
 	process            atomic.Pointer[codexProcess]
+	done               <-chan struct{}
 	dir, exe           os.FileInfo
 	version, runtimeID string
 }
@@ -94,11 +95,14 @@ func PrepareCodex(ctx context.Context, cfg Config, opts ExecOptions) (*PreparedC
 	}
 	proc.threadID = sid
 	c.setThreadID(sid)
-	slot := &PreparedCodex{dir: cwd, exe: info, version: cfg.CLIVersion, runtimeID: cfg.RuntimeID}
+	slot := &PreparedCodex{done: proc.readerDone, dir: cwd, exe: info, version: cfg.CLIVersion, runtimeID: cfg.RuntimeID}
 	slot.process.Store(proc)
 	ok = true
 	return slot, nil
 }
+
+// Done closes when the app-server stream ends, including during idle time.
+func (s *PreparedCodex) Done() <-chan struct{} { return s.done }
 
 func (s *PreparedCodex) Close() {
 	if s != nil {

@@ -47,28 +47,26 @@ cd ..
 先按上游说明完成本机 Codex 与 Multica 登录，确认原版运行正常。使用独立测试环境，先停用该运行端原有 Daemon，避免两个执行器同时接单。真实任务可能产生模型费用。不要把试验二进制覆盖到系统安装路径。
 
 ```sh
-export MULTICA_WARM_POOL=1
-export MULTICA_CODEX_STANDBY=1
-# 可选：需要重启后自动预热时才指定。父目录必须是自己的私有目录。
-install -d -m 700 "$HOME/.multica-pool-demo"
-export MULTICA_CODEX_STANDBY_PROFILE="$HOME/.multica-pool-demo/first.local.json"
-"$WORK/multica-pool" daemon start --foreground
+(
+  export MULTICA_WARM_POOL=1
+  export MULTICA_CODEX_STANDBY=1
+  # 可选：需要重启后自动预热时才指定。父目录必须是自己的私有目录。
+  install -d -m 700 "$HOME/.multica-pool-demo"
+  export MULTICA_CODEX_STANDBY_PROFILE="$HOME/.multica-pool-demo/first.local.json"
+  "$WORK/multica-pool" daemon start --foreground
+)
 ```
 
 - 第一次没有配置时，首个符合条件的任务正常冷启动，同时学习这个成员、工作区、运行端、Agent、模型和内置技能的启动参数。每个 Daemon 只保持一个配置和一个空位。
-- 不设置 `MULTICA_CODEX_STANDBY_PROFILE` 时只在内存中学习。指定时，首次创建权限为 0600 的本地元数据文件，不覆盖已有文件，不保存对话正文或任务凭据。文件含标识信息，请留在本机。不同的运行端请用不同路径。要更换模型或成员，重启并指定新的文件名。
-- 配置有效且已缓存所需内置技能时，下一次启动可提前准备空线程。准备失败时请求继续走原路径，后台按 1 至 60 秒退避重试。预热和正式接管时都会复核配置。
+- 不设置 `MULTICA_CODEX_STANDBY_PROFILE` 时只在内存中学习。指定时，先写入权限为 0600 的临时文件，再用同目录硬链接发布完整配置，不覆盖已有文件（文件系统不支持硬链接时只在内存中学习），不保存对话正文或任务凭据。文件含标识信息，请留在本机。不同的运行端请用不同路径。要更换模型或成员，重启并指定新的文件名。
+- 配置有效且已缓存所需内置技能时，下一次启动可提前准备空线程。准备失败或空闲进程退出时，请求继续走原路径，后台按 1 至 60 秒退避补位，无需等待下一次请求。预热和正式接管时都会复核配置。
 - 在日志中找到 `codex standby ready` 后，用同一成员新建一个会话发消息。出现 `codex first turn using prepared thread` 才表示首轮真的命中。只有 `warm session reused` 不足以证明首轮命中。重启 Daemon 后再做一次。
 - 预热仅适用于内置 Codex、明确模型、发起人是运行端主人、首次普通 Chat 消息或符合条件的 Issue 根评论。原有会话继续走上游。自定义启动命令、模型覆盖、外部工具、额外技能、已有工作目录、本地项目目录和自动化任务等不走这条路径。当前支持无技能或单个已缓存的内置 `multica-platform` 技能。
 - 登录项或后台服务未必继承终端环境变量。先用前台进程确认命中；不要把任何任务凭据写进配置。预热不会替代 Multica 自身的授权、会话存储和权限策略。
 
 ## 4. 关闭与撤回
 
-前台按 Ctrl-C 停下测试 Daemon。取消以下两个变量后，用原有方式启动原版 Daemon；原版的会话复用设置保持原来的值。
-
-```sh
-unset MULTICA_CODEX_STANDBY MULTICA_CODEX_STANDBY_PROFILE
-```
+前台按 Ctrl-C 停下测试 Daemon，再用原有方式启动原版 Daemon。请保留上面命令的圆括号：三个环境变量只在子 Shell 内生效，退出后父终端的原值（包括未设置状态）不变，无需手动 unset。
 
 如需撤回刚才的未提交补丁，回到测试用 Multica 仓库根目录执行：
 
