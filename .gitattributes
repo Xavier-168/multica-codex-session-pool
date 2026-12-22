@@ -1,0 +1,4 @@
+* text=auto eol=lf
+multica/LICENSE -text
+multica/NOTICE -text
+multica/hooks.patch -text whitespace=-space-before-tab

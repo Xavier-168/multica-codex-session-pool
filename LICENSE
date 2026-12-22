@@ -1,0 +1,12 @@
+This distribution has two scopes:
+
+* The independent Go package under pool/, its tests and the original
+  documentation are provided under the MIT License (see pool/LICENSE).
+* The Multica integration under multica/ is based on Multica v0.16.0.
+  It is distributed under the full Multica License in multica/LICENSE,
+  with the attribution in multica/NOTICE. The MIT license on pool/
+  does not relicense Multica or the combined product.
+
+Original additions copyright (c) 2026 Xavier-168.
+Multica copyright 2025-2026 Index Labs (Hong Kong) Limited.
+https://github.com/multica-ai/multica

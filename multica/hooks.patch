@@ -1,0 +1,177 @@
+diff --git a/server/internal/daemon/daemon.go b/server/internal/daemon/daemon.go
+--- a/server/internal/daemon/daemon.go
++++ b/server/internal/daemon/daemon.go
+@@ -1,3 +1,5 @@
++// Modified by Xavier-168: opt-in Codex first-turn standby for Multica v0.16.0.
++
+ package daemon
+
+ import (
+@@ -526,11 +528,12 @@
+
+ // Daemon is the local agent runtime that polls for and executes tasks.
+ type Daemon struct {
+-	cfg        Config
+-	client     *Client
+-	repoCache  repoCacheBackend
+-	skillCache *SkillBundleCache
++	cfg              Config
++	client           *Client
++	repoCache        repoCacheBackend
++	skillCache       *SkillBundleCache
+ 	warmPool         *agent.WarmSessionPool
++	firstTurn        firstTurnManager
+ 	larkCLIInstaller *larkCLIInstaller
+ 	logger           *slog.Logger
+
+@@ -2331,6 +2334,8 @@
+
+ 	// Deregister runtimes on shutdown (uses a fresh context since ctx will be cancelled).
+ 	defer d.deregisterRuntimes()
++	defer d.firstTurn.close()
++	d.preloadStandby()
+
+ 	// Start workspace sync loop to discover newly created workspaces.
+ 	go d.workspaceSyncLoop(ctx)
+@@ -9058,7 +9063,14 @@
+ 	// *os.File cannot cross its JSON response back to us. Claiming there would
+ 	// leave the agent running with no protection at all — which is exactly the
+ 	// re-dispatch window this guards.
+-	envClaim, err := execenv.ClaimEnvRoot(taskRootDirParams(d.cfg.WorkspacesRoot, task))
++	standby := d.takeCodexStandby(task, provider, usesCustomProfileCommand)
++	var envClaim *execenv.EnvRootClaim
++	if standby != nil {
++		envClaim = standby.claim
++		defer standby.finish()
++	} else {
++		envClaim, err = execenv.ClaimEnvRoot(taskRootDirParams(d.cfg.WorkspacesRoot, task))
++	}
+ 	if err != nil {
+ 		return TaskResult{}, fmt.Errorf("claim execution environment: %w", err)
+ 	}
+@@ -9531,6 +9543,10 @@
+ 			if localAssignment != nil {
+ 				prepParams.LocalWorkDir = localAssignment.AbsPath
+ 			}
++			if standby != nil {
++				// Keep the claimed path stable while preparing the real task.
++				prepParams.TaskID, prepParams.IssueIdentifier = standby.id, ""
++			}
+ 			env, err = d.prepareExecutionEnvironment(prepareCtx, prepParams)
+ 			if err != nil {
+ 				return TaskResult{}, asEnvironmentSetupFailure(fmt.Errorf("prepare execution environment: %w", err))
+@@ -10194,6 +10210,10 @@
+ 		ClaudeSettingsPath:     env.ClaudeSettingsPath,
+ 		QwenpawWorkspace:       env.QwenpawWorkspace,
+ 		WarmPoolBriefHash:      agent.HashWarmBrief(runtimeBrief),
++	}
++	if standby != nil && taskWarmPool != nil && env.RootDir == standby.claim.RootDir() && runtimeBriefWritten {
++		execOpts.Standby = standby.proc
++		execOpts.FirstBrief = runtimeBrief
+ 	}
+ 	// Some providers do not reliably load the per-task runtime config files we
+ 	// write into the task workdir:
+diff --git a/server/pkg/agent/agent.go b/server/pkg/agent/agent.go
+--- a/server/pkg/agent/agent.go
++++ b/server/pkg/agent/agent.go
+@@ -1,3 +1,5 @@
++// Modified by Xavier-168: opt-in Codex first-turn standby for Multica v0.16.0.
++
+ // Package agent provides a unified interface for executing prompts via
+ // coding agents (Claude Code, CodeBuddy, Codex, Copilot, OpenCode, DevEco Code,
+ // OpenClaw, Hermes, Pi, Oh-My-Pi, Cursor, Kimi, Reasonix, Kiro, Antigravity, Qoder,
+@@ -194,6 +196,10 @@
+ 	// the pool evicts the stale warm process and spawns fresh so the provider
+ 	// loads the updated instructions.
+ 	WarmPoolBriefHash string
++
++	// A one-shot empty thread, not a prior conversation.
++	Standby    *PreparedCodex
++	FirstBrief string
+ 	// piMcpExtensionPath is set by piBackend.Execute after it writes the
+ 	// temporary MCP extension. The daemon does not fill it.
+ 	piMcpExtensionPath string
+diff --git a/server/pkg/agent/codex.go b/server/pkg/agent/codex.go
+--- a/server/pkg/agent/codex.go
++++ b/server/pkg/agent/codex.go
+@@ -1,3 +1,5 @@
++// Modified by Xavier-168: opt-in Codex first-turn standby for Multica v0.16.0.
++
+ package agent
+
+ import (
+@@ -387,7 +389,8 @@
+ // codexBackend implements Backend by spawning `codex app-server --listen stdio://`
+ // and communicating via JSON-RPC 2.0 over stdin/stdout.
+ type codexBackend struct {
+-	cfg Config
++	preparing bool
++	cfg       Config
+ }
+
+ func buildCodexArgs(opts ExecOptions, logger *slog.Logger) []string {
+@@ -1184,6 +1187,11 @@
+ 		fingerprint = b.warmFingerprint(execPath, runtimeCmd, codexArgs, opts)
+ 		proc = b.acquireWarmProcess(opts.ResumeSessionID, fingerprint)
+ 	}
++	prepared := false
++	if pooled && proc == nil && opts.Standby != nil && opts.FirstBrief != "" && opts.ResumeSessionID == "" {
++		proc = opts.Standby.take(b, execPath, runtimeCmd, codexArgs, opts, fingerprint)
++		prepared = proc != nil
++	}
+ 	warmHit := proc != nil
+ 	var activeLaunches int64
+ 	if warmHit {
+@@ -1250,7 +1258,7 @@
+ 		rateLimits:               newRateLimitTracker(opts.OnRateLimits),
+ 		// A reused thread keeps its cumulative usage total so this turn's
+ 		// usage is the delta since the previous turn.
+-		preserveUsageBaseline: warmHit,
++		preserveUsageBaseline: warmHit && !prepared,
+ 		onGuardianRateLimit: func() {
+ 			guardianRateLimitTripped.Store(true)
+ 			b.cfg.Logger.Warn("codex Guardian approval rate-limit circuit opened",
+@@ -1345,7 +1353,7 @@
+ 			// The parked process already holds this thread loaded; skip the
+ 			// handshake and thread setup entirely.
+ 			threadID = proc.threadID
+-			resumed = true
++			resumed = !prepared
+ 			c.setThreadID(threadID)
+ 			b.cfg.Logger.Info("codex warm session reused",
+ 				"task_id", b.cfg.TaskID,
+@@ -1489,6 +1497,10 @@
+ 		// call, not ours: it depends on whether this surface's conversation is
+ 		// still readable, which this package cannot see (MUL-5722).
+ 		turnPrompt := b.skillTurnPrompt(runCtx, c, prompt, opts)
++		if prepared {
++			// No task brief existed when thread/start ran.
++			turnPrompt = opts.FirstBrief + "\n\n" + turnPrompt
++		}
+ 		turnParams := map[string]any{
+ 			"threadId": threadID,
+ 			"input":    codexTurnInput(turnPrompt, opts.ResumeExpected, resumed, opts.ResumeContinuityNotice),
+diff --git a/server/pkg/agent/codex_process.go b/server/pkg/agent/codex_process.go
+--- a/server/pkg/agent/codex_process.go
++++ b/server/pkg/agent/codex_process.go
+@@ -1,3 +1,5 @@
++// Modified by Xavier-168: opt-in Codex first-turn standby for Multica v0.16.0.
++
+ package agent
+
+ import (
+@@ -334,7 +336,13 @@
+ 			return nil, fmt.Errorf("create warm codex temp dir: %w", err)
+ 		}
+ 		taskEnvFile = filepath.Join(sessionDir, "task-env.json")
+-		if err := WriteTaskEnvFile(taskEnvFile, b.cfg.Env); err != nil {
++		var overlayErr error
++		if b.preparing {
++			overlayErr = ClearTaskEnvFile(taskEnvFile)
++		} else {
++			overlayErr = WriteTaskEnvFile(taskEnvFile, b.cfg.Env)
++		}
++		if err := overlayErr; err != nil {
+ 			_ = os.RemoveAll(sessionDir)
+ 			return nil, fmt.Errorf("write warm codex task env overlay: %w", err)
+ 		}
